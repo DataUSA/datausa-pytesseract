@@ -1,10 +1,10 @@
+{{- if .Values.configMap }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{.Values.fullnameOverride}}
+  name: {{ include "app.fullname" . }}
   labels:
-    {{- include "chart-app.labels" . | nindent 4 }}
+    {{- include "app.labels" . | nindent 4 }}
 data:
-  {{- with .Values.configMap }}
-    {{- toYaml . | nindent 2 }}
-  {{- end }}
+  {{- toYaml .Values.configMap | nindent 2 }}
+{{- end }}

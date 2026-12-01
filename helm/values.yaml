@@ -1,0 +1,134 @@
+# Defaults for the on-prem chart. Environment-specific values belong in
+# /etc/datawheel/values-datausa-pytesseract.yaml (cluster-owned), not here.
+# The legacy helm/<project>.yaml files target GKE and are no longer supported
+# by this chart.
+
+nameOverride: ""
+fullnameOverride: datausa-pytesseract
+
+image:
+  repository: ""        # required; full repository, no tag
+  digest: ""            # sha256:...; wins over tag (CI supplies it)
+  tag: ""               # fallback; defaults to Chart.appVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: regcred
+
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 7777
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+# Credentials are NOT chart values. Point at Secrets created outside the chart.
+# `new-app-db.sh <ns> datausa-pytesseract ch` creates datausa-pytesseract-db with
+# TESSERACT_BACKEND; envFrom loads it directly. Add optional Secrets here, e.g.
+# one carrying TESSERACT_DEBUG_TOKEN or TESSERACT_CACHE for Redis.
+existingSecret: datausa-pytesseract-db
+existingSecrets: []
+
+configMap:
+  TESSERACT_SCHEMA: /app/etc/schema
+  TESSERACT_DEBUG: "false"
+  # TESSERACT_CACHE is intentionally unset: the app defaults to the in-process
+  # cache (":memory:?dfsize=100"). For Redis, put TESSERACT_CACHE in the Secret
+  # instead of here, so it is not duplicated across envFrom sources.
+  UVICORN_WORKERS: "1"
+  MAX_CONCURRENCY: "300"
+  TESSERACT_CHUNK_LIMIT: "200000"
+  TESSERACT_QUERY_LIMIT: "1000000"
+
+# Entries here are rendered after envFrom and may use valueFrom, e.g. to map a
+# credential owned by another Secret without copying it into the chart:
+#   - name: TESSERACT_BACKEND
+#     valueFrom:
+#       secretKeyRef:
+#         name: datausa-pytesseract-db
+#         key: TESSERACT_BACKEND
+env: []
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    cpu: "2"
+    memory: 4Gi
+
+# The app loads every schema at startup. Give it up to 15 minutes before
+# Kubernetes restarts the container.
+startupProbe:
+  httpGet:
+    path: /
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 90
+
+readinessProbe:
+  httpGet:
+    path: /
+    port: http
+  periodSeconds: 15
+  timeoutSeconds: 10
+  failureThreshold: 3
+
+livenessProbe:
+  httpGet:
+    path: /
+    port: http
+  periodSeconds: 45
+  timeoutSeconds: 30
+  failureThreshold: 3
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 80
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-body-size: "16m"
+  hosts: []             # required when ingress.enabled is true
+
+networkPolicy:
+  enabled: true
+  # Keep the ingress port equal to service.port if you change it.
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - port: 7777
+          protocol: TCP
+  # Egress to a node-local database is opened by new-app-db.sh. List only
+  # destinations outside that path here.
+  egress: []

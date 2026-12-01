@@ -1,0 +1,46 @@
+# Copy to /etc/datawheel/values-datausa-pytesseract.yaml (0600) on the node.
+# Replace every <placeholder>. Never put credentials in this file: they live in
+# the Secrets named below. CI passes image.repository and image.digest.
+fullnameOverride: datausa-pytesseract
+
+image:
+  repository: "<registry>/<project>/<repo>/datausa-pytesseract"
+  digest: ""          # CI passes --set image.digest=sha256:...
+  tag: ""             # fallback only
+
+# new-app-db.sh <ns> datausa-pytesseract ch creates this Secret with the
+# TESSERACT_BACKEND key. The chart loads it with envFrom, non-optionally.
+existingSecret: datausa-pytesseract-db
+existingSecrets: []
+
+configMap:
+  TESSERACT_DEBUG: "false"
+  TESSERACT_SCHEMA: /app/etc/schema
+  UVICORN_WORKERS: "1"
+  MAX_CONCURRENCY: "300"
+  TESSERACT_CHUNK_LIMIT: "200000"
+  TESSERACT_QUERY_LIMIT: "1000000"
+  # ingress-nginx is in the cluster CIDR; uvicorn trusts these peers for
+  # X-Forwarded-* headers. Use the cluster's service/pod CIDR.
+  FORWARDED_ALLOW_IPS: "<cluster-cidr>"
+  # For external Redis, put TESSERACT_CACHE in the Secret instead.
+
+ingress:
+  enabled: true
+  hosts:
+    - host: "<app-host>"
+      paths:
+        - path: /
+          pathType: Prefix
+
+networkPolicy:
+  # new-app-db.sh already opens egress to the node's database ports.
+  # Add rules here only for databases or APIs outside that path.
+  egress: []
+  # egress:
+  #   - to:
+  #       - ipBlock:
+  #           cidr: "<db-subnet>"
+  #     ports:
+  #       - { port: 8123, protocol: TCP }
+  #       - { port: 9000, protocol: TCP }

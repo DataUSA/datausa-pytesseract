@@ -40,3 +40,12 @@ To run the container:
 ```bash
 docker run --rm --env-file=.env.local -p 7777:7777 datausa-tesseract:latest
 ```
+
+### On-prem K3s
+
+The chart in [`helm/`](./helm) deploys the API to the Datawheel on-prem K3s
+platform, and [`.github/workflows/deploy-onprem.yml`](./.github/workflows/deploy-onprem.yml)
+builds and deploys it by image digest from the `develop` branch. See
+[`helm/README.md`](./helm/README.md) for the namespace, Secret and values
+ConfigMap setup. The older `helm/<project>.yaml` values files and `google-gke-*`
+workflows target the previous GKE chart and are no longer supported.

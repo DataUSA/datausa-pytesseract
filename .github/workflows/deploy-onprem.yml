@@ -1,0 +1,154 @@
+# Build the image on the self-hosted caleuche-tailscale runner (already on
+# Headscale) and deploy the Helm chart to the on-prem K3s cluster by digest.
+# Cluster-owned values come from the ConfigMap and win over the repo defaults.
+#
+# Required GitHub Environment "orion-development":
+#   secrets:   GCP_SA_KEY, K8S_DEPLOYER_TOKEN
+#   variables: GCP_ARTIFACT_REGISTRY_LOCATION, GCP_PROJECT_ID,
+#              GCP_ARTIFACT_REGISTRY_NAME, GCP_IMAGE_NAME (on-prem image name,
+#              e.g. datausa-pytesseract), K3S_API_HOST, K3S_CA_DATA
+#
+#   gh variable set GCP_IMAGE_NAME --env orion-development --body datausa-pytesseract
+#   gh variable set K3S_API_HOST --env orion-development --body "k3s-node.<net-domain>"
+#   gh variable set K3S_CA_DATA --env orion-development --body \
+#     "$(ssh datawheel@orion 'sudo sed -n "s/.*certificate-authority-data: //p" /etc/rancher/k3s/k3s.yaml')"
+#
+# The namespace needs a regcred pull Secret, the datausa-pytesseract-db Secret
+# from new-app-db.sh, and the datausa-pytesseract-values ConfigMap holding
+# /etc/datawheel/values-datausa-pytesseract.yaml. See helm/README.md.
+name: "[DEV][On-prem] Build + Deploy"
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+
+concurrency:
+  group: deploy-onprem-datausa-dev
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.17.3 # keep in sync with HELM_VERSION on the node
+      - name: Lint and render the chart
+        run: |
+          set -Eeuo pipefail
+          helm lint ./helm -f helm/values-onprem.example.yaml \
+            --set image.repository=example.invalid/datausa-pytesseract
+          helm template datausa-pytesseract ./helm -n datausa-dev \
+            -f helm/values-onprem.example.yaml \
+            --set image.repository=example.invalid/datausa-pytesseract \
+            --set image.digest=sha256:0000 >/dev/null
+
+  build:
+    needs: lint
+    runs-on: caleuche-tailscale
+    environment: orion-development
+    timeout-minutes: 45
+    env:
+      REGISTRY: ${{ vars.GCP_ARTIFACT_REGISTRY_LOCATION }}-docker.pkg.dev
+      IMAGE: ${{ vars.GCP_ARTIFACT_REGISTRY_LOCATION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GCP_ARTIFACT_REGISTRY_NAME }}/${{ vars.GCP_IMAGE_NAME }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Preflight
+        run: |
+          set -Eeuo pipefail
+          docker version
+      - name: Build and push
+        id: build
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          DOCKER_CONFIG: ${{ runner.temp }}/docker
+          DOCKER_BUILDKIT: "1"
+          TAG: ${{ github.sha }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$DOCKER_CONFIG"
+          key="$RUNNER_TEMP/gcp-key.json"
+          printf '%s' "$GCP_SA_KEY" > "$key"
+          base64 -w0 "$key" | docker login -u _json_key_base64 --password-stdin "https://$REGISTRY"
+          rm -f "$key"
+          docker build -t "$IMAGE:$TAG" .
+          docker push "$IMAGE:$TAG"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG" | cut -d@ -f2)
+          [[ $digest == sha256:* ]] || { echo "could not read the pushed digest" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Clean up
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/docker" "$RUNNER_TEMP/gcp-key.json"
+
+  deploy:
+    needs: build
+    runs-on: caleuche-tailscale
+    environment: orion-development
+    timeout-minutes: 30
+    env:
+      NAMESPACE: datausa-dev
+      RELEASE: datausa-pytesseract
+      VALUES_CONFIGMAP: datausa-pytesseract-values
+      IMAGE: ${{ vars.GCP_ARTIFACT_REGISTRY_LOCATION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GCP_ARTIFACT_REGISTRY_NAME }}/${{ vars.GCP_IMAGE_NAME }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Preflight
+        run: |
+          set -Eeuo pipefail
+          helm version --short
+          kubectl version --client
+      - name: Check the runner can reach the API
+        env:
+          K3S_API_HOST: ${{ vars.K3S_API_HOST }}
+        run: |
+          set -Eeuo pipefail
+          timeout 10 bash -c "</dev/tcp/${K3S_API_HOST}/6443"
+      - name: Kubeconfig
+        env:
+          K8S_DEPLOYER_TOKEN: ${{ secrets.K8S_DEPLOYER_TOKEN }}
+          K3S_CA_DATA: ${{ vars.K3S_CA_DATA }}
+          K3S_API_HOST: ${{ vars.K3S_API_HOST }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          printf '%s' "$K3S_CA_DATA" | base64 -d > "$RUNNER_TEMP/ca.crt"
+          kubectl config set-cluster k3s --server="https://${K3S_API_HOST}:6443" \
+            --certificate-authority="$RUNNER_TEMP/ca.crt" --embed-certs=true
+          kubectl config set-credentials deployer --token="$K8S_DEPLOYER_TOKEN"
+          kubectl config set-context ci --cluster=k3s --user=deployer --namespace="$NAMESPACE"
+          kubectl config use-context ci
+      - name: Check permissions
+        run: |
+          set -Eeuo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          kubectl auth can-i create deployments -n "$NAMESPACE" --quiet
+          ! kubectl auth can-i get nodes --quiet
+      - name: Read cluster values
+        run: |
+          set -Eeuo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          kubectl get configmap "$VALUES_CONFIGMAP" -o jsonpath='{.data.values\.yaml}' > "$RUNNER_TEMP/cluster-values.yaml"
+          test -s "$RUNNER_TEMP/cluster-values.yaml"
+      - name: Deploy by digest
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          helm upgrade --install "$RELEASE" ./helm -n "$NAMESPACE" \
+            --atomic --wait --timeout 20m --history-max 3 \
+            -f ./helm/values.yaml -f "$RUNNER_TEMP/cluster-values.yaml" \
+            --set image.repository="$IMAGE" --set image.digest="$DIGEST"
+      - name: Clean up
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig" "$RUNNER_TEMP/ca.crt" "$RUNNER_TEMP/cluster-values.yaml"

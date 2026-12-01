@@ -53,8 +53,11 @@ ENV PATH=/app/bin:$PATH
 # Create the runtime user and group
 RUN <<EOT
 set -ex
-groupadd -r tesseract
-useradd --system --home /app --gid tesseract --no-user-group tesseract
+# Explicit numeric UID/GID: Kubernetes Pod Security "restricted" cannot verify a
+# non-numeric USER, and the chart runs the pod as 1000:1000.
+groupadd --gid 1000 tesseract
+useradd --uid 1000 --gid 1000 --home-dir /app --no-create-home \
+    --shell /usr/sbin/nologin --no-user-group tesseract
 EOT
 
 ENTRYPOINT ["tini", "-v", "--", "/docker-entrypoint.sh"]
