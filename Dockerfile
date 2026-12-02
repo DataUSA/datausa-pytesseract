@@ -50,15 +50,9 @@ FROM ubuntu:noble as runtime
 # Include virtual environment in PATH
 ENV PATH=/app/bin:$PATH
 
-# Create the runtime user and group
-RUN <<EOT
-set -ex
-# Explicit numeric UID/GID: Kubernetes Pod Security "restricted" cannot verify a
-# non-numeric USER, and the chart runs the pod as 1000:1000.
-groupadd --gid 1000 tesseract
-useradd --uid 1000 --gid 1000 --home-dir /app --no-create-home \
-    --shell /usr/sbin/nologin --no-user-group tesseract
-EOT
+# The ubuntu:noble base image already provides the `ubuntu` user and group with
+# UID/GID 1000, which satisfies the Kubernetes Pod Security "restricted" policy
+# (numeric, non-root). No need to create a separate user.
 
 ENTRYPOINT ["tini", "-v", "--", "/docker-entrypoint.sh"]
 
@@ -86,12 +80,12 @@ EOT
 
 # Copy runtime files
 COPY --chmod=755 docker-entrypoint.sh /
-COPY --from=builder --chown=tesseract:tesseract /app /app
-COPY --chown=tesseract:tesseract etc /app/etc
-COPY --chown=tesseract:tesseract ./app.py /app/app.py
+COPY --from=builder --chown=ubuntu:ubuntu /app /app
+COPY --chown=ubuntu:ubuntu etc /app/etc
+COPY --chown=ubuntu:ubuntu ./app.py /app/app.py
 
 # Replace runtime user and cwd
-USER tesseract
+USER ubuntu
 WORKDIR /app
 
 # Tests to ensure correct configuration and permissions
